@@ -49,7 +49,10 @@
 #      run exists. Every run re-reads all open PRs and restacks from scratch,
 #      so the newest run covers the older ones. Exactly one run (the newest)
 #      proceeds, and only after the previous one finished: restacks stay
-#      serialized and the latest state is always processed.
+#      serialized and the latest state is always processed. A failed API
+#      call is retried, never fatal (classification errors count as live).
+#      After MAX_WAIT_SECONDS the gate proceeds with a warning instead of
+#      timing out red; the job-level group below then serializes.
 # The gate classifies other runs from their `run-name` (event action, PR
 # number, PR author, sender), which is why run-name encodes them.
 # The stacking job keeps its job-level concurrency group as a safety net
@@ -120,6 +123,10 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SETTLE_SECONDS: '20'
           POLL_SECONDS: '15'
+          # Wait budget, kept well under timeout-minutes so the gate never
+          # times out red. Past it the gate proceeds with a warning and the
+          # stacking job's concurrency group serializes instead.
+          MAX_WAIT_SECONDS: '1800'
         run: |
           set -euo pipefail
           decide() { echo "run=$1" >> "$GITHUB_OUTPUT"; echo "Decision: run=$1 ($2)"; exit 0; }
@@ -131,7 +138,8 @@ jobs:
             decide true "dry-run dispatch mutates nothing; no wait"
           fi
 
-          # Prints "live" or "ignore" for a run described by event fields.
+          # Prints "live", "ignore", or "unknown" (an API call failed) for a run
+          # described by event fields.
           # A synchronize sent by someone other than dependabot[bot] whose head
           # commit the stack script wrote (author dependabot[bot], committer
           # github-actions[bot]) and whose commits all pass the foreign-commit
@@ -145,12 +153,12 @@ jobs:
             fi
             local head foreign
             head=$(gh api "repos/${GH_REPO}/commits/${sha}" \
-              --jq '"\(.author.login // "")|\(.committer.login // "")"') || { echo live; return; }
+              --jq '"\(.author.login // "")|\(.committer.login // "")"') || { echo unknown; return; }
             foreign=$(gh api "repos/${GH_REPO}/pulls/${pr}/commits?per_page=100" --jq '
               [ .[] | select(((.author.login // "") != "dependabot[bot]")
                 or ((.committer.login // "")
                     | IN("web-flow", "github-actions[bot]", "dependabot[bot]") | not)) ]
-              | length') || { echo live; return; }
+              | length') || { echo unknown; return; }
             if [ "$head" = 'dependabot[bot]|github-actions[bot]' ] && [ "$foreign" = 0 ]; then
               echo ignore
             else
@@ -158,14 +166,18 @@ jobs:
             fi
           }
 
+          # Unknown for this run counts as live: better one extra restack.
           me=$(classify "$EVENT_NAME" "$ACTION" "$PR_NUMBER" "$PR_AUTHOR" "$SENDER" "$HEAD_SHA")
           if [ "$me" = ignore ]; then
             decide false "self-triggered: the stack script's own force-push (sender ${SENDER}); the pushing run already restacked"
           fi
 
           # Classify another run from its run-name into CLASS (a global, so the
-          # cache survives; no command substitution). Unknown formats count as
-          # live (fail safe: wait for them / let them win).
+          # cache survives; no command substitution). Unknown title formats
+          # count as live (fail safe: wait for them / let them win). An API
+          # failure gives "unknown", which is not cached: the loop waits and
+          # classifies again, so a self-triggered run is never mistaken for a
+          # newer live run (which would wrongly supersede this one).
           declare -A cache=()
           classify_run() {
             local id="$1" sha="$2" title="$3"
@@ -184,17 +196,32 @@ jobs:
               fi
             fi
             CLASS=${cache[$id]}
+            if [ "$CLASS" = unknown ]; then unset 'cache[$id]'; fi
           }
 
           sleep "$SETTLE_SECONDS"
+          deadline=$((SECONDS + MAX_WAIT_SECONDS))
           while :; do
-            runs=$(gh api "repos/${GH_REPO}/actions/workflows/dependabot-stack.yml/runs?per_page=50" \
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::warning::Gate waited ${MAX_WAIT_SECONDS}s for older live runs; proceeding, the job concurrency group serializes."
+              decide true "wait budget spent"
+            fi
+            # A transient API failure must not fail the gate (red): poll again.
+            if ! runs=$(gh api "repos/${GH_REPO}/actions/workflows/dependabot-stack.yml/runs?per_page=50" \
               --jq '.workflow_runs[] | select(.status != "completed")
-                | "\(.id)\t\(.head_sha)\t\(.display_title)"')
+                | "\(.id)\t\(.head_sha)\t\(.display_title)"'); then
+              echo "Listing workflow runs failed; retrying in ${POLL_SECONDS}s."
+              sleep "$POLL_SECONDS"
+              continue
+            fi
             older=""
             while IFS=$'\t' read -r id sha title; do
               [ -n "$id" ] && [ "$id" != "$RUN_ID" ] || continue
               classify_run "$id" "$sha" "$title"
+              if [ "$CLASS" = unknown ]; then
+                older+=" ${id}(unclassified)"
+                continue
+              fi
               [ "$CLASS" = live ] || continue
               if [ "$id" -gt "$RUN_ID" ]; then
                 decide false "superseded by newer live run ${id}, which restacks the latest state"
