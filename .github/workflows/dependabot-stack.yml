@@ -24,15 +24,44 @@
 # script normalizes it with Yarn on each rebased npm branch and amends the
 # Dependabot commit; see its header for the pull_request_target safety rules.
 #
-# Concurrency is set on the JOB, not the workflow. pull_request_target fires
-# for every PR, and the job `if` skips non-Dependabot PRs. With a
-# workflow-level group, that skipped run still entered the group and replaced
-# (cancelled) a pending Dependabot run or manual dispatch. A skipped job never
-# enters a job-level group. Inside the group GitHub keeps one running and one
-# pending run, so a newer pending run can still replace an older one; that is
-# safe because every run re-reads all open PRs and stacks from scratch.
-# Dry-run dispatches use their own group: they mutate nothing, so they never
-# queue behind, or replace, a live restack.
+# Why there is a gate job (no red "cancelled" checks on PR heads):
+# Every restack force-pushes N dependabot/* branches, and each push fires
+# pull_request_target: synchronize. Earlier the stacking job alone held a
+# job-level concurrency group (cancel-in-progress: false), but GitHub keeps
+# only ONE pending run per group and cancels the pending one it replaces, so
+# every restack left N-1 PR heads with a cancelled "Stack Dependabot PRs"
+# check (gh shows it as fail; the native-stack UI calls the stack
+# unmergeable). Example: runs 46708594273..46708632243, all cancelled at
+# 17:54 on 2026-12-01 after run 46708505154 restacked #311. The `gate` job
+# below runs OUTSIDE any concurrency group, so it is never cancelled, and
+# decides whether the stacking job runs at all. A job skipped by its `if` is
+# neutral on the PR, not red. The gate skips:
+#   1. Self-triggered runs: a synchronize whose sender is not dependabot[bot]
+#      (the script pushes with the PAT) and whose head commit was written by
+#      the script (author dependabot[bot], committer github-actions[bot]),
+#      with every PR commit passing the foreign-commit rule. The run that
+#      pushed already processed the whole stack, so nothing is lost. A human
+#      push leaves a human-authored or human-committed commit on the branch,
+#      so its run is NOT skipped and the script still holds that PR.
+#   2. Superseded runs: after a short settle delay the gate waits until no
+#      OLDER live run (Dependabot PR event or live dispatch, minus
+#      self-triggered ones) is still active, then skips itself if a NEWER live
+#      run exists. Every run re-reads all open PRs and restacks from scratch,
+#      so the newest run covers the older ones. Exactly one run (the newest)
+#      proceeds, and only after the previous one finished: restacks stay
+#      serialized and the latest state is always processed. A failed API
+#      call is retried, never fatal (classification errors count as live).
+#      After MAX_WAIT_SECONDS the gate proceeds with a warning instead of
+#      timing out red; the job-level group below then serializes.
+# The gate classifies other runs from their `run-name` (event action, PR
+# number, PR author, sender), which is why run-name encodes them.
+# The stacking job keeps its job-level concurrency group as a safety net
+# (the gate already serializes, so it should never hold a pending run).
+# It is on the job, not the workflow: pull_request_target fires for every PR,
+# and a workflow-level group let a skipped non-Dependabot run replace a pending
+# Dependabot run. A skipped job never enters a job-level group. Dry-run
+# dispatches skip the gate's wait and use their own group: they mutate
+# nothing, so they never queue behind, or replace, a live restack.
 # Safety rules (hold check, retarget-before-push ordering, rollback) are in
 # the header of .github/scripts/stack-dependabot-prs.sh. PRs with commits not
 # authored by dependabot[bot] are held out of the stack and never rewritten.
@@ -40,6 +69,13 @@
 # held PRs), and mutates nothing on GitHub.
 
 name: Dependabot Stack
+# The gate job parses this title for other runs; keep the bracket format.
+run-name: >-
+  Dependabot Stack [${{ github.event_name == 'workflow_dispatch'
+  && (inputs.dry_run == 'true' && 'dispatch dry-run' || 'dispatch live')
+  || format('{0} pr={1} author={2} sender={3}', github.event.action,
+  github.event.pull_request.number, github.event.pull_request.user.login,
+  github.event.sender.login) }}]
 
 on:
   pull_request_target:
@@ -60,15 +96,152 @@ permissions:
   pull-requests: write
 
 jobs:
-  stack-dependabot-prs:
-    name: Stack Dependabot PRs
+  gate:
+    name: Stack gate
     runs-on: ubuntu-latest
-    # Dependabot author on PR events; always run for manual dispatch.
-    # The webhook payload and the REST API the stack script lists PRs with
-    # both use the login `dependabot[bot]`.
+    # Same filter as the stacking job. No concurrency group on purpose: a job
+    # in a group can be cancelled while pending, and cancelled shows red.
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event.pull_request.user.login == 'dependabot[bot]')
+    timeout-minutes: 60
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Skip self-triggered or superseded runs
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN || secrets.XOON_NPM_PUBLISH_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          SENDER: ${{ github.event.sender.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SETTLE_SECONDS: '20'
+          POLL_SECONDS: '15'
+          # Wait budget, kept well under timeout-minutes so the gate never
+          # times out red. Past it the gate proceeds with a warning and the
+          # stacking job's concurrency group serializes instead.
+          MAX_WAIT_SECONDS: '1800'
+        run: |
+          set -euo pipefail
+          decide() { echo "run=$1" >> "$GITHUB_OUTPUT"; echo "Decision: run=$1 ($2)"; exit 0; }
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "ERROR: Neither secrets.GH_TOKEN nor secrets.XOON_NPM_PUBLISH_TOKEN is set." >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$DRY_RUN" = true ]; then
+            decide true "dry-run dispatch mutates nothing; no wait"
+          fi
+
+          # Prints "live", "ignore", or "unknown" (an API call failed) for a run
+          # described by event fields.
+          # A synchronize sent by someone other than dependabot[bot] whose head
+          # commit the stack script wrote (author dependabot[bot], committer
+          # github-actions[bot]) and whose commits all pass the foreign-commit
+          # rule is the script's own force-push: ignore it.
+          classify() {
+            local event="$1" action="$2" pr="$3" author="$4" sender="$5" sha="$6"
+            if [ "$event" = workflow_dispatch ]; then echo live; return; fi
+            if [ "$author" != 'dependabot[bot]' ]; then echo ignore; return; fi
+            if [ "$action" != synchronize ] || [ "$sender" = 'dependabot[bot]' ]; then
+              echo live; return
+            fi
+            local head foreign
+            head=$(gh api "repos/${GH_REPO}/commits/${sha}" \
+              --jq '"\(.author.login // "")|\(.committer.login // "")"') || { echo unknown; return; }
+            foreign=$(gh api "repos/${GH_REPO}/pulls/${pr}/commits?per_page=100" --jq '
+              [ .[] | select(((.author.login // "") != "dependabot[bot]")
+                or ((.committer.login // "")
+                    | IN("web-flow", "github-actions[bot]", "dependabot[bot]") | not)) ]
+              | length') || { echo unknown; return; }
+            if [ "$head" = 'dependabot[bot]|github-actions[bot]' ] && [ "$foreign" = 0 ]; then
+              echo ignore
+            else
+              echo live
+            fi
+          }
+
+          # Unknown for this run counts as live: better one extra restack.
+          me=$(classify "$EVENT_NAME" "$ACTION" "$PR_NUMBER" "$PR_AUTHOR" "$SENDER" "$HEAD_SHA")
+          if [ "$me" = ignore ]; then
+            decide false "self-triggered: the stack script's own force-push (sender ${SENDER}); the pushing run already restacked"
+          fi
+
+          # Classify another run from its run-name into CLASS (a global, so the
+          # cache survives; no command substitution). Unknown title formats
+          # count as live (fail safe: wait for them / let them win). An API
+          # failure gives "unknown", which is not cached: the loop waits and
+          # classifies again, so a self-triggered run is never mistaken for a
+          # newer live run (which would wrongly supersede this one).
+          declare -A cache=()
+          classify_run() {
+            local id="$1" sha="$2" title="$3"
+            if [ -z "${cache[$id]:-}" ]; then
+              local re_dry='\[dispatch dry-run\]$' re_live='\[dispatch live\]$'
+              local re_pr='\[([a-z_]+) pr=([0-9]+) author=([^ ]*) sender=([^ ]*)\]$'
+              if [[ "$title" =~ $re_dry ]]; then
+                cache[$id]=ignore
+              elif [[ "$title" =~ $re_live ]]; then
+                cache[$id]=live
+              elif [[ "$title" =~ $re_pr ]]; then
+                cache[$id]=$(classify pull_request_target "${BASH_REMATCH[1]}" \
+                  "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "$sha")
+              else
+                cache[$id]=live
+              fi
+            fi
+            CLASS=${cache[$id]}
+            if [ "$CLASS" = unknown ]; then unset 'cache[$id]'; fi
+          }
+
+          sleep "$SETTLE_SECONDS"
+          deadline=$((SECONDS + MAX_WAIT_SECONDS))
+          while :; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::warning::Gate waited ${MAX_WAIT_SECONDS}s for older live runs; proceeding, the job concurrency group serializes."
+              decide true "wait budget spent"
+            fi
+            # A transient API failure must not fail the gate (red): poll again.
+            if ! runs=$(gh api "repos/${GH_REPO}/actions/workflows/dependabot-stack.yml/runs?per_page=50" \
+              --jq '.workflow_runs[] | select(.status != "completed")
+                | "\(.id)\t\(.head_sha)\t\(.display_title)"'); then
+              echo "Listing workflow runs failed; retrying in ${POLL_SECONDS}s."
+              sleep "$POLL_SECONDS"
+              continue
+            fi
+            older=""
+            while IFS=$'\t' read -r id sha title; do
+              [ -n "$id" ] && [ "$id" != "$RUN_ID" ] || continue
+              classify_run "$id" "$sha" "$title"
+              if [ "$CLASS" = unknown ]; then
+                older+=" ${id}(unclassified)"
+                continue
+              fi
+              [ "$CLASS" = live ] || continue
+              if [ "$id" -gt "$RUN_ID" ]; then
+                decide false "superseded by newer live run ${id}, which restacks the latest state"
+              fi
+              older+=" ${id}"
+            done <<< "$runs"
+            if [ -z "$older" ]; then
+              decide true "newest live run and no older live run active"
+            fi
+            echo "Waiting for older live run(s):${older}"
+            sleep "$POLL_SECONDS"
+          done
+
+  stack-dependabot-prs:
+    name: Stack Dependabot PRs
+    needs: gate
+    runs-on: ubuntu-latest
+    # Skipped (neutral, not red) when the gate found the run self-triggered or
+    # superseded. The gate already applied the Dependabot/dispatch filter.
+    if: needs.gate.outputs.run == 'true'
     concurrency:
       group: >-
         dependabot-stack-${{ github.repository }}-${{

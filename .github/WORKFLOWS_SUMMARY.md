@@ -59,9 +59,18 @@ whose lockfile conflict or normalization fails, or whose update ends up empty,
 is held out with a conflict comment. The workflow sets up Node (`.nvmrc`) and
 Corepack without a dependency cache (`pull_request_target`).
 
-The stack workflow's concurrency group is on the job, not the workflow, so a
-skipped non-Dependabot `pull_request_target` run can no longer cancel a pending
-Dependabot run or dispatch; dry-run dispatches use a separate group.
+A restack force-pushes every stacked branch, and each push fires
+`pull_request_target: synchronize`. GitHub keeps only one pending run per
+concurrency group and cancels the one it replaces, which used to leave a red
+cancelled `Stack Dependabot PRs` check on most PR heads after every restack. A
+`Stack gate` job outside any concurrency group now skips the stacking job
+(neutral, not red) for the script's own pushes (sender not `dependabot[bot]`,
+head commit authored by `dependabot[bot]` and committed by
+`github-actions[bot]`) and for runs that a newer live run supersedes. The newest
+live run waits for older ones to finish, so restacks stay serialized. A human
+push still runs the stack and gets the PR held. The stacking job keeps its
+job-level concurrency group as a safety net; dry-run dispatches use a separate
+group and skip the gate's wait. Details are in the workflow header.
 
 Dependabot scope: version updates cover **direct** dependencies only
 (transitives move with their direct parent). Dependabot alerts and security
